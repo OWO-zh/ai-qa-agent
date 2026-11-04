@@ -80,10 +80,10 @@ flowchart LR
 
     %% ========== ③ 答案生成节点 ==========
     ANSWER[③ answer_node 结果整合<br/>分点展开 + 标注来源]:::generate
-    ANSWER -.->|生成异常| ANSWER_FB[兜底话术替换]:::fallback
+    ANSWER -.->|生成异常/空响应| ANSWER_FB[重试或工具结果兜底]:::fallback
 
     ANSWER --> CHECK{答案合法非空?}:::decide
-    CHECK -- 否 --> EMPTY_FB[替换为兜底回答]:::fallback
+    CHECK -- 否 --> EMPTY_FB[重试或工具结果兜底]:::fallback
     CHECK -- 是 --> DONE
 
     DECIDE_FB & ANSWER_FB & EMPTY_FB --> DONE
@@ -193,7 +193,7 @@ flowchart LR
 - **会话级索引隔离**：每会话持有独立 RAGManager，上传构建只影响本会话，不污染共享示例库缓存，支持一键恢复
 - **云端部署体验**：Streamlit Cloud 一键部署，共享缓存模型与示例知识库索引（开箱即问），首次加载后秒级响应
 - **企业级安全防护**：SQL 白名单校验、文件格式白名单、会话级数据隔离，敏感数据不出域
-- **多级容错降级**：工具重试→关键词扩展/SQL自纠错→LLM异常静默兜底→全局兜底回答，四级机制，系统静默失败率 0%
+- **多级容错降级**：工具重试→关键词扩展/SQL自纠错→LLM 空响应重试/工具结果兜底→全局兜底回答，四级机制，系统静默失败率 0%
 - **可视化交互界面**：Streamlit 多页面应用——首页含功能徽章 + 快速提问 chips + 20 条预设问题一键测试 + 工具调用日志面板；架构页展示完整 Mermaid 流程图与技术栈清单
 
 ## 🛠️ 技术栈
@@ -201,7 +201,7 @@ flowchart LR
 |------|----------|
 | Agent框架 | LangGraph（状态图、条件边、自动重试）|
 | RAG 引擎 | LangChain + FAISS + BM25(jieba中文分词) + BGE-Reranker + HuggingFace Embeddings(懒加载) |
-| 大模型 | qwen-plus(兼容 OpenAI API) |
+| 大模型 | qwen3.8-flash(兼容 OpenAI API) |
 | 搜索引擎 | Tavily Search API |
 | 前端 | Streamlit(自定义css主题) |
 | 语言 | Python 3.10+ |
@@ -238,7 +238,7 @@ aliyun_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
 tavily_api_key: "你的Tavily搜索密钥"
 
 # ===== 可选（不填则使用默认值）=====
-llm_model: "qwen-plus"
+llm_model: "qwen3.8-flash"
 reranker_model: "BAAI/bge-reranker-base"
 max_retries: 2
 ```
@@ -266,7 +266,7 @@ streamlit run app.py
 aliyun_api_key = "你的阿里云百炼API密钥"
 aliyun_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 tavily_api_key = "你的Tavily搜索密钥"
-llm_model = "qwen-plus"
+llm_model = "qwen3.8-flash"
 reranker_model = "BAAI/bge-reranker-base"
 max_retries = "2"
 demo_password = "你的演示访问密码"
@@ -320,7 +320,7 @@ ai-qa-agent/
 - **RAG 知识范围内回答准确率**：90%+
 - **无匹配内容拒答准确率**：96%
 - **系统静默失败率**：0%（20 条用例全覆盖）
-- **多工具复杂查询**:10-15s
+- **多工具复杂查询**:3-7s（qwen3.8-flash，本地实测，不含首次模型加载）
 - **SQL自纠错**:2/2成功
 
 ## ⚠️ 已知边界
@@ -328,7 +328,7 @@ ai-qa-agent/
 - **联网搜索依赖海外网络环境**：本地受限网络下无法访问搜索服务时，系统会降级为友好提示并记录日志，不会报错崩溃
 
 ## 📋 技术决策记录
-关键设计取舍的完整论证见 [技术决策记录](docs/decisions.md)，覆盖：重排序模型懒加载共享单例 vs 冷启动预加载、会话级限额 vs 全局/IP 限额、限流提示措辞策略、首次提问模型加载等待的接受与提示策略。
+关键设计取舍的完整论证见 [技术决策记录](docs/decisions.md)，覆盖：重排序模型懒加载共享单例 vs 冷启动预加载、会话级限额 vs 全局/IP 限额、限流提示措辞策略、首次提问模型加载等待的接受与提示策略、LLM 思考模式关闭与 60 秒超时、答案上下文清洗策略。
 
 ## 🛤️ 后续规划
 

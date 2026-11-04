@@ -173,10 +173,10 @@ AGENT_FLOW = """flowchart LR
 
     %% ========== ③ 答案生成节点 ==========
     ANSWER[③ answer_node 结果整合<br/>分点展开 + 标注来源]:::generate
-    ANSWER -.->|生成异常| ANSWER_FB[兜底话术替换]:::fallback
+    ANSWER -.->|生成异常/空响应| ANSWER_FB[重试或工具结果兜底]:::fallback
 
     ANSWER --> CHECK{答案合法非空?}:::decide
-    CHECK -- 否 --> EMPTY_FB[替换为兜底回答]:::fallback
+    CHECK -- 否 --> EMPTY_FB[重试或工具结果兜底]:::fallback
     CHECK -- 是 --> DONE
 
     DECIDE_FB & ANSWER_FB & EMPTY_FB --> DONE
@@ -319,7 +319,7 @@ with col1:
 with col2:
     st.markdown("""
     **LLM & 搜索**
-    - qwen-plus（阿里云百炼）
+    - qwen3.8-flash（阿里云百炼）
     - Tavily Search API
     - OpenAI 兼容接口
 
@@ -340,7 +340,7 @@ with col3:
     **语言 & 环境**
     - Python 3.10+
     - SQLite 本地数据库
-    - HuggingFace 模型懒加载
+    - HuggingFace 模型共享单例懒加载
     """)
 
 st.markdown("---")
@@ -350,11 +350,11 @@ st.markdown("## ✨ 核心技术亮点")
 
 highlights = [
     ("🎯 智能意图路由",
-     "基于 LLM Function Calling 自动识别用户意图，匹配最优信息源。支持单工具查询与多工具并行调度，工具调度准确率 100%（20/20 用例验证）。"),
+     "基于 LLM Function Calling 自动识别用户意图，匹配最优信息源。支持单工具查询与多工具协同调度，工具调度准确率 100%（20/20 用例验证）。"),
     ("📚 混合检索 RAG",
      "FAISS 向量语义检索 + BM25（jieba 中文分词）关键词检索双路召回，合并去重后经 BGE-Reranker 精排。引入来源多样性算法，避免多文档场景下的检索偏置问题。"),
     ("🛡️ 四级容错降级",
-     "一级：工具失败自动重试 → 二级：关键词扩展 / SQL 错误回传 LLM 修正 → 三级：LLM 调用异常静默兜底 → 四级：全局兜底回答，系统静默失败率 0%。"),
+     "一级：工具失败自动重试 → 二级：关键词扩展 / SQL 错误回传 LLM 修正 → 三级：LLM 空响应重试 / 工具结果兜底 → 四级：全局兜底回答，系统静默失败率 0%。"),
     ("🔒 企业级安全",
      "SQL 三层校验（SELECT 白名单 + 关键字黑名单 + 表名白名单）。文件上传防路径遍历、类型白名单、大小限制。API Key 通过 .gitignore 保护。"),
     ("📊 可观测性",

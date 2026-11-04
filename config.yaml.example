@@ -8,6 +8,6 @@ aliyun_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
 tavily_api_key: "你的Tavily搜索密钥"
 
 # ===== 可选（不填则使用默认值）=====
-llm_model: "qwen-plus"                         # 大模型名称，可选 qwen-max / qwen-turbo-latest
+llm_model: "qwen3.8-flash"                         # 大模型名称，可选 qwen-max / qwen-turbo-latest
 reranker_model: "BAAI/bge-reranker-base"       # 重排序模型，可选 bge-reranker-v2-m3
 max_retries: 2                                  # SQL 错误最大重试次数

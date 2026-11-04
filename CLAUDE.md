@@ -65,3 +65,6 @@
 - 8 秒提问冷却(app.py:220 MIN_INTERVAL):time.time 差值判断,拦截不扣额度
 - pills st.rerun() 修复:点击建议问题即提问,同一 chip 可重复点击
 - 限流文案引导式措辞:「重新进入会话可继续体验」,不点破绕过机制
+- Qwen3.8 思考模式显式关闭(agent.py LLM_EXTRA_BODY)+LLM 60s 超时(agent.py:88)
+- 工具参数二次校验(空query回退用户原问题)+答案空响应重试/工具结果兜底(agent.py)
+- 答案上下文清洗(剔除tool_calls,保留最近8条,工具结果摘要;prompt_tokens 11499→905)
