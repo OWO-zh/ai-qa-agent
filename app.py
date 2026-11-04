@@ -15,6 +15,7 @@ app.py — Streamlit 可视化界面
 """
 
 import os
+os.environ["TRANSFORMERS_VERBOSITY"] = "error"
 import sys
 import time
 import uuid
