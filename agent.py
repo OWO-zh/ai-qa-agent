@@ -48,7 +48,7 @@ try:
     config["aliyun_api_key"] = st.secrets["aliyun_api_key"]
     config["aliyun_base_url"] = st.secrets["aliyun_base_url"]
     config["tavily_api_key"] = st.secrets["tavily_api_key"]
-    config["llm_model"] = st.secrets.get("llm_model", "qwen-plus")
+    config["llm_model"] = st.secrets.get("llm_model", "qwen3.8-flash")
     config["reranker_model"] = st.secrets.get("reranker_model", "BAAI/bge-reranker-base")
     config["max_retries"] = int(st.secrets.get("max_retries", "2"))
     config["demo_password"] = st.secrets.get("demo_password", "")
@@ -85,12 +85,17 @@ else:
 
 from rag_utils import RAGManager
 
-openai_client = OpenAI(api_key=config["aliyun_api_key"], base_url=config["aliyun_base_url"])
+openai_client = OpenAI(api_key=config["aliyun_api_key"], base_url=config["aliyun_base_url"], timeout=60.0)  # LLM 调用超时 60s，防网络异常长时间挂起
 tavily_client = TavilyClient(api_key=config["tavily_api_key"])
 
 ALLOWED_SQL_TABLES = ["employees", "departments", "salary"]
 FORBIDDEN_SQL_KEYWORDS = ["drop", "delete", "update", "insert", "alter", "create", "truncate"]
 MAX_RETRY_TIMES = int(config.get("max_retries", 2))
+
+# Qwen3.8 系列默认开启思考模式（返回 reasoning_content，延迟与输出 token 明显增加）。
+# 本项目为工具调度与结构化问答，无需思维链，显式关闭以保证响应速度与成本可控。
+# DashScope 兼容模式：enable_thinking 位于请求体顶层，openai SDK 通过 extra_body 透传。
+LLM_EXTRA_BODY = {"enable_thinking": False}
 
 # ==================== 日志配置 ====================
 logger = logging.getLogger("Agent")
@@ -302,7 +307,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "query_database",
-            "description": "查询公司员工数据库，仅支持 SELECT。涉及员工信息、薪资、部门时使用。",
+            "description": "查询公司员工数据库，仅支持 SELECT。涉及员工信息、薪资、部门、人员名单、谁负责、哪些人时使用。",
             "parameters": {
                 "type": "object",
                 "properties": {"query_str": {"type": "string", "description": "SQL SELECT 语句"}},
@@ -323,6 +328,164 @@ TOOLS = [
         }
     }
 ]
+
+# ==================== 诊断与确定性兜底辅助 ====================
+TOOL_DISPLAY_NAMES = {
+    "search_web": "联网搜索",
+    "query_database": "数据库查询",
+    "search_knowledge_base": "知识库检索",
+}
+# 工具返回的错误前缀：用于标记 partial 状态，并在兜底回答中避免透出原始异常
+TOOL_ERROR_PREFIXES = ("搜索服务异常", "知识库检索异常", "知识库未启用", "SQL执行错误", "SQL执行被拦截")
+FALLBACK_CONTENT_LIMIT = 220
+ANSWER_TOOL_CONTENT_LIMIT = 800   # 注入答案上下文的单个工具结果上限
+ANSWER_HISTORY_LIMIT = 8          # 答案上下文保留的最近自然语言消息数（约 4 轮）
+
+
+def _latest_user_query(messages: list) -> str:
+    """取最近一条用户消息内容，用作工具参数缺失时的回退检索词。
+
+    参数:
+        messages: 当前对话消息列表
+
+    返回:
+        最近一条用户消息的纯文本，未找到时返回空字符串
+    """
+    for msg in reversed(messages):
+        if msg.get("role") == "user":
+            content = msg.get("content") or ""
+            return content.strip() if isinstance(content, str) else ""
+    return ""
+
+
+def _collect_turn_tool_records(messages: list) -> list:
+    """收集当前轮次的工具执行记录（只取最后一个用户消息之后的部分）。
+
+    返回:
+        [(工具名, 工具返回内容), ...]，按执行顺序排列
+    """
+    records = []
+    for msg in reversed(messages):
+        if msg.get("role") == "tool":
+            records.append((msg.get("name", "unknown_tool"), msg.get("content", "")))
+        elif msg.get("role") in ("user", "assistant"):
+            break  # 只收集本轮，遇到用户/助手消息即停止
+    records.reverse()
+    return records
+
+
+def _build_tool_fallback(records: list) -> str:
+    """LLM 空响应/异常时，用本轮工具结果拼出可读的确定性回答。
+
+    不暴露原始异常堆栈；工具报错统一转成"未成功返回结果"的中性表述。
+
+    参数:
+        records: _collect_turn_tool_records 返回的工具记录
+
+    返回:
+        面向用户的兜底回答文本
+    """
+    if not records:
+        return "抱歉，本次未能生成有效回答，请稍后重试或换一种问法。"
+    parts = ["模型本次未能生成完整回答，以下为本轮工具返回的信息，供你参考："]
+    for idx, (name, content) in enumerate(records, 1):
+        label = TOOL_DISPLAY_NAMES.get(name, name)
+        text = (content or "").strip()
+        if any(text.startswith(prefix) for prefix in TOOL_ERROR_PREFIXES):
+            text = f"本次{label}未成功返回结果。"
+        else:
+            if len(text) > FALLBACK_CONTENT_LIMIT:
+                text = text[:FALLBACK_CONTENT_LIMIT] + "……"
+        parts.append(f"{idx}. 【{label}】\n{text}")
+    return "\n\n".join(parts)
+
+
+def _format_tool_results_for_answer(records: list) -> str:
+    """把本轮工具结果格式化为答案上下文中的文本块。
+
+    参数:
+        records: _collect_turn_tool_records 返回的工具记录
+
+    返回:
+        带序号和工具名的结果文本
+    """
+    parts = []
+    for idx, (name, content) in enumerate(records, 1):
+        label = TOOL_DISPLAY_NAMES.get(name, name)
+        text = (content or "").strip()
+        if any(text.startswith(prefix) for prefix in TOOL_ERROR_PREFIXES):
+            text = f"本次{label}未成功返回结果。"
+        elif len(text) > ANSWER_TOOL_CONTENT_LIMIT:
+            text = text[:ANSWER_TOOL_CONTENT_LIMIT] + "……"
+        parts.append(f"{idx}. 【{label}】\n{text}")
+    return "\n\n".join(parts)
+
+
+def _build_answer_context(messages: list, sys_msg: dict, tool_records: list) -> list:
+    """构造答案专用上下文：自然语言历史 + 本轮工具结果摘要。
+
+    刻意剔除 assistant.tool_calls 与 tool 角色消息：原始工具调用链会让模型
+    在答案阶段继续模仿调用工具（返回 tool_calls、content 为空），同时也会
+    造成多轮对话 prompt_tokens 快速膨胀。工具结果以文本摘要注入 system 消息。
+
+    参数:
+        messages: 完整对话消息列表
+        sys_msg: 答案节点系统提示
+        tool_records: 本轮工具执行记录
+
+    返回:
+        可直接传给 LLM 的消息列表（system + 最近若干轮自然语言对话）
+    """
+    history = []
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "user" and isinstance(content, str) and content.strip():
+            history.append({"role": "user", "content": content})
+        elif role == "assistant" and isinstance(content, str) and content.strip() and not msg.get("tool_calls"):
+            history.append({"role": "assistant", "content": content})
+        # tool 消息与带 tool_calls 的 assistant 消息一律跳过
+    history = history[-ANSWER_HISTORY_LIMIT:]
+
+    sys_content = sys_msg["content"]
+    if tool_records:
+        sys_content += (
+            "\n\n【本轮工具执行结果】\n"
+            + _format_tool_results_for_answer(tool_records)
+            + "\n\n请严格基于以上工具结果直接回答，禁止调用任何工具。"
+        )
+    return [{"role": "system", "content": sys_content}] + history
+
+
+def _log_llm_response(node: str, resp) -> None:
+    """记录 LLM 响应诊断信息（finish_reason / 空内容 / 工具调用 / 思考 token）。
+
+    用于定位"答案为空"的真实原因，并验证思考模式是否已关闭。
+
+    参数:
+        node: 节点标识（decide / answer / answer-retry）
+        resp: OpenAI SDK 的 ChatCompletion 响应对象
+    """
+    try:
+        choice = resp.choices[0]
+        msg = choice.message
+        usage = getattr(resp, "usage", None)
+        details = getattr(usage, "completion_tokens_details", None)
+        logger.info(
+            "[LLM诊断] %s finish=%s content_len=%d tool_calls=%s reasoning_len=%d "
+            "reasoning_tokens=%s prompt_tokens=%s completion_tokens=%s",
+            node,
+            getattr(choice, "finish_reason", None),
+            len(msg.content or ""),
+            bool(getattr(msg, "tool_calls", None)),
+            len(getattr(msg, "reasoning_content", None) or ""),
+            getattr(details, "reasoning_tokens", None),
+            getattr(usage, "prompt_tokens", None),
+            getattr(usage, "completion_tokens", None),
+        )
+    except Exception as e:
+        logger.debug(f"[LLM诊断] 记录失败: {e}")
+
 
 # ==================== 节点定义 ====================
 def decide_node(state: AgentState):
@@ -356,6 +519,7 @@ def decide_node(state: AgentState):
         "3. 内部文档/制度 → search_knowledge_base\n"
         "4. 常识直接回答\n"
         "5. 多源问题可同时调用多个工具。搜索时自动带上2026年时间关键词，保证时效性。\n"
+        "6. 若问题同时涉及文档/PDF 内容与人员信息（谁、哪些人、负责人、同事、员工、部门、薪资任一），必须同时调用 search_knowledge_base 和 query_database；涉及最新外部信息时再加 search_web。命中文档关键词时仍要判断是否需要其他工具，禁止只调用其中一个。\n"
         "员工表 employees：name, department, salary, hire_date"
     )
     if state.get("has_sql_error") and state.get("error_message"):
@@ -371,7 +535,8 @@ def decide_node(state: AgentState):
 
     try:
         resp = openai_client.chat.completions.create(
-            model=config.get("llm_model", "qwen-plus"), messages=messages, tools=TOOLS, tool_choice="auto"
+            model=config.get("llm_model", "qwen3.8-flash"), messages=messages, tools=TOOLS, tool_choice="auto",
+            extra_body=LLM_EXTRA_BODY
         )
     except Exception as e:
         logger.error(f"决策节点 LLM 调用异常: {str(e)}")
@@ -383,6 +548,7 @@ def decide_node(state: AgentState):
         logger.info(f"<<< 决策节点 异常兜底 耗时 {time.time() - start:.2f}s")
         return {"messages": [fallback]}
 
+    _log_llm_response("decide", resp)
     msg = resp.choices[0].message
 
     if msg.tool_calls:
@@ -426,29 +592,63 @@ def tool_execute_node(state: AgentState):
     sql_err = False
     err_msg = ""
     retry = state.get("retry_count", 0)
+    fallback_query = _latest_user_query(state["messages"])
 
     try:
         for tc in tool_calls:
             func_name = tc["function"]["name"]
             try:
                 args = json.loads(tc["function"]["arguments"])
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, TypeError):
                 results.append({"role": "tool", "tool_call_id": tc["id"], "name": func_name,
                             "content": "参数解析失败"})
                 all_ok = False
                 continue
+            if not isinstance(args, dict):
+                results.append({"role": "tool", "tool_call_id": tc["id"], "name": func_name,
+                            "content": "参数格式错误"})
+                all_ok = False
+                continue
 
             if func_name == "search_web":
-                content = search_web(args.get("query", ""))
-            elif func_name == "query_database":
-                content = query_database(args.get("query_str", ""))
-                logger.info(f"[SQL] 返回结果长度: {len(content)}")
-                if "SQL执行错误" in content or "SQL执行被拦截" in content:
-                    sql_err = True
-                    err_msg = content
+                query = (args.get("query") or "").strip() if isinstance(args.get("query"), str) else ""
+                if not query:
+                    # 模型偶发返回空参数：回退用用户原始问题，避免 Tavily 直接报 Query is missing
+                    query = fallback_query
+                    logger.warning(f"[搜索] 模型未提供 query，回退使用用户原始问题: {query[:50]}")
+                if not query:
+                    content = "搜索关键词为空，已跳过联网搜索。"
                     all_ok = False
+                else:
+                    content = search_web(query)
+                    if content.startswith("搜索服务异常"):
+                        all_ok = False
+                        err_msg = content
+            elif func_name == "query_database":
+                query_str = (args.get("query_str") or "").strip() if isinstance(args.get("query_str"), str) else ""
+                if not query_str:
+                    content = "SQL语句为空，已跳过数据库查询。"
+                    all_ok = False
+                else:
+                    content = query_database(query_str)
+                    logger.info(f"[SQL] 返回结果长度: {len(content)}")
+                    if "SQL执行错误" in content or "SQL执行被拦截" in content:
+                        sql_err = True
+                        err_msg = content
+                        all_ok = False
             elif func_name == "search_knowledge_base":
-                content = search_knowledge_base(args.get("query", ""))
+                query = (args.get("query") or "").strip() if isinstance(args.get("query"), str) else ""
+                if not query:
+                    query = fallback_query
+                    logger.warning(f"[知识库] 模型未提供 query，回退使用用户原始问题: {query[:50]}")
+                if not query:
+                    content = "知识库检索关键词为空，已跳过检索。"
+                    all_ok = False
+                else:
+                    content = search_knowledge_base(query)
+                    if content.startswith("知识库检索异常") or content.startswith("知识库未启用"):
+                        all_ok = False
+                        err_msg = content
             else:
                 content = f"未知工具: {func_name}"
                 all_ok = False
@@ -482,8 +682,8 @@ def answer_node(state: AgentState):
     将所有工具返回的结果和对话历史整合，由 LLM 生成面向用户的自然语言回答。
     要求标注信息来源，并对多份文档分别总结。
 
-    LLM 调用异常时采用方案A（静默兜底）：返回通用错误提示，
-    完整错误信息写入日志供排查。
+    LLM 调用异常或返回空内容时：先重试一次，仍失败则用本轮工具结果
+    拼出确定性兜底回答；完整错误信息写入日志供排查。
 
     参数:
         state: 当前 AgentState，messages 中包含工具返回结果
@@ -512,52 +712,56 @@ def answer_node(state: AgentState):
             "【核心规则】你现在处于最终答案生成阶段，禁止输出任何工具调用（tool_calls），直接给出自然语言回答。"
         )
     }
-    # 组合消息
-    all_msgs = [sys_msg] + messages
+    # 本轮工具记录：用于空响应时的确定性兜底
+    tool_records = _collect_turn_tool_records(messages)
+    # 答案专用上下文：剔除原始 tool_calls/tool 消息，避免模型在答案阶段继续调用工具
+    answer_messages = _build_answer_context(messages, sys_msg, tool_records)
+
+    answer = ""
+    llm_failed = False
 
     try:
-        resp = openai_client.chat.completions.create(model=config.get("llm_model", "qwen-plus"), messages=all_msgs)
-        answer = resp.choices[0].message.content
+        resp = openai_client.chat.completions.create(
+            model=config.get("llm_model", "qwen3.8-flash"), messages=answer_messages,
+            extra_body=LLM_EXTRA_BODY
+        )
+        _log_llm_response("answer", resp)
+        answer = (resp.choices[0].message.content or "").strip()
     except Exception as e:
         logger.error(f"答案生成节点 LLM 调用异常: {str(e)}")
-        answer = "抱歉，系统暂时无法整合信息，请稍后重试或者换一种问法。"
-        logger.info(f"<<< 答案生成 异常兜底 耗时 {time.time() - start:.2f}s")
+        llm_failed = True
 
-        # 异常分支也要清空上一轮工具日志，防止残留（非 Streamlit 静默跳过）
-        try:
-            st.session_state["last_tools"] = []
-        except Exception:
-            pass
-        return {
-            "final_answer": answer,
-            "messages": [{"role": "assistant", "content": answer}]
+    # 空响应重试一次：模型可能在答案阶段仍试图继续调用工具，导致 content 为空
+    if not answer and not llm_failed:
+        logger.warning("[答案生成] 首次响应为空，追加约束后重试一次")
+        retry_sys = {
+            "role": "system",
+            "content": answer_messages[0]["content"] + "\n\n【上次回复为空】请直接输出自然语言答案，禁止调用任何工具；若信息不足，请明确说明缺失项。",
         }
+        try:
+            resp = openai_client.chat.completions.create(
+                model=config.get("llm_model", "qwen3.8-flash"), messages=[retry_sys] + answer_messages[1:],
+                extra_body=LLM_EXTRA_BODY
+            )
+            _log_llm_response("answer-retry", resp)
+            answer = (resp.choices[0].message.content or "").strip()
+        except Exception as e:
+            logger.error(f"答案生成重试异常: {str(e)}")
 
-    # 如果答案为空，补上提示
-    if not answer or answer.strip() == "":
-        answer = "抱歉，系统暂时无法整合信息，请稍后重试或者换一种问法。"
+    # 仍为空：用本轮工具结果做确定性兜底，避免只返回通用道歉
+    if not answer:
+        answer = _build_tool_fallback(tool_records)
+        logger.warning(f"[答案生成] 使用工具结果兜底（工具记录 {len(tool_records)} 条）")
 
     # 如果答案看起来像工具调用，则强制替换
     if answer.strip().startswith('{') and '"name"' in answer and '"arguments"' in answer:
         answer = "系统处理复杂查询时出现了内部错误，已自动重定向，请稍后重试或简化提问。"
-
-    # ========== 收集本轮工具执行记录（只取当前轮次）==========
-    tool_records = []
-    for msg_item in reversed(state["messages"]):
-        if msg_item.get("role") == "tool":
-            tool_name = msg_item.get("name", "unknown_tool")
-            tool_content = msg_item.get("content", "")
-            tool_records.append((tool_name, tool_content))
-        elif msg_item.get("role") in ("user", "assistant"):
-            break  # 只收集本轮，遇到用户/助手消息即停止
-    tool_records.reverse()  # 恢复时间顺序
 
     # 存入会话状态，前端直接读取（非 Streamlit 环境静默跳过）
     try:
         st.session_state["last_tools"] = tool_records
     except Exception:
         pass  # 命令行测试入口无 st.session_state，忽略
-    # =====================================================
 
     logger.info(f"<<< 答案生成 耗时 {time.time() - start:.2f}s")
     return {
